@@ -27,6 +27,10 @@ separates "the section applies to this kind of case" from "the outcome for this 
 v3 -> v4 (same day): with gpt-4.1-mini, 19 of 23 pair-check conflicts were false, mostly complementary sections
 (one adds steps or details the other omits) or identical outcomes. v4 requires outcomes that cannot both be true
 and a concrete value on both sides; the code also rejects empty or identical outcomes.
+Week 8: (1) a conflict from the holistic main call must be confirmed by the pairwise check on the same pair (Week-7
+false conflicts N012, N022: different thresholds, same outcome for the customer); (2) sections the reranker graded 3
+enter the pair check even when the grader marked them irrelevant (probe C01: the policy side was graded irrelevant
+and never compared).
 Keeping the policy in code makes every decision traceable to a judgment and lets the judgments be tested and
 tuned separately from the policy. The conflict check drops pairs the code can refute (same document, same section,
 a side graded irrelevant, out-of-scope case), which is where near-misses are expected to be caught.
@@ -112,7 +116,7 @@ PAIR_SCHEMA = {
     "additionalProperties": False,
 }
 
-MAX_PAIR_SECTIONS = 5
+MAX_PAIR_SECTIONS = 6
 
 
 @dataclass
@@ -213,10 +217,31 @@ def decide(g: Grade) -> Grade:
     return g
 
 
-def candidate_pairs(g: Grade, citations: list[str]) -> list[tuple[str, str]]:
-    """Pairs of relevant/partial sections from different documents (first MAX_PAIR_SECTIONS in reranked order)."""
-    kept = [c for c in citations if g.relevance.get(c) in ("relevant", "partial")][:MAX_PAIR_SECTIONS]
-    return [(a, b) for i, a in enumerate(kept) for b in kept[i + 1:] if a.split("#")[0] != b.split("#")[0]]
+def candidate_pairs(g: Grade, citations: list[str], extra: list[str] | None = None) -> list[tuple[str, str]]:
+    """Pairs from different documents among the relevant/partial sections plus ``extra`` (sections the reranker
+    graded 3), first MAX_PAIR_SECTIONS in reranked order, plus every pair the main call flagged as a conflict."""
+    extra = set(extra or [])
+    kept = [c for c in citations if g.relevance.get(c) in ("relevant", "partial") or c in extra][:MAX_PAIR_SECTIONS]
+    pairs = [(a, b) for i, a in enumerate(kept) for b in kept[i + 1:] if a.split("#")[0] != b.split("#")[0]]
+    seen = {frozenset(p) for p in pairs}
+    for x in g.conflicts:
+        if frozenset((x["a"], x["b"])) not in seen:
+            pairs.append((x["a"], x["b"]))
+            seen.add(frozenset((x["a"], x["b"])))
+    return pairs
+
+
+def confirm_main_conflicts(g: Grade) -> Grade:
+    """Keep a main-call conflict only if the pairwise check on the same pair also found a conflict."""
+    verdict = {frozenset((p["a"], p["b"])): p["conflict"] for p in g.pair_checks}
+    kept = []
+    for x in g.conflicts:
+        if x.get("source") == "pair_check" or verdict.get(frozenset((x["a"], x["b"])), False):
+            kept.append(x)
+        else:
+            g.rejected_conflicts.append({**x, "rejected_because": "not confirmed by pair check"})
+    g.conflicts = kept
+    return decide(g)
 
 
 def build_pair_messages(analysis: Analysis, pairs: list[tuple[str, str]], store: SectionStore) -> list[dict]:
@@ -252,15 +277,17 @@ def apply_pair_checks(g: Grade, pairs: list[tuple[str, str]], out: dict) -> Grad
     return decide(g)
 
 
-def grade(llm, analysis: Analysis, citations: list[str], store: SectionStore, pairwise: bool = True) -> Grade:
+def grade(llm, analysis: Analysis, citations: list[str], store: SectionStore, pairwise: bool = True,
+          extra_pair_sections: list[str] | None = None) -> Grade:
     if not citations:
         return Grade("escalate", "no_evidence", {}, [{"question": q, "status": "not_in_documents", "evidence": []}
                                                      for q in analysis.sub_questions], [], [], [], "no candidates")
     out, _ = llm.chat_json(build_messages(analysis, citations, store), SCHEMA, "evidence_grade")
     g = interpret(out, analysis, citations)
     if pairwise:
-        pairs = candidate_pairs(g, citations)
+        pairs = candidate_pairs(g, citations, extra_pair_sections)
         if pairs:
             pout, _ = llm.chat_json(build_pair_messages(analysis, pairs, store), PAIR_SCHEMA, "conflict_pairs")
             apply_pair_checks(g, pairs, pout)
+        confirm_main_conflicts(g)
     return g

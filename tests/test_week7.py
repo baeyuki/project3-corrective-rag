@@ -115,8 +115,18 @@ def test_corrective_retriever_end_to_end_offline(tmp_path):
                     "sub_questions": ["Hàng khuyến mãi tháng 10 đổi do nhu cầu trong bao nhiêu ngày?",
                                       "Phí đổi hàng do nhu cầu là bao nhiêu?"]}
         n = messages[1]["content"].count("\n\n[") + 1
-        if "pairs" in props:                         # pairwise check: the main call already found the conflict
-            return {"pairs": []}
+        if "pairs" in props:                         # pairwise check confirms the C01 pair only
+            import re
+            user = messages[1]["content"]
+            heads = {int(n): line for n, line in re.findall(r"^\[(\d+)\] (.+)$", user, flags=re.M)}
+            c01 = {STORE.block(c).splitlines()[0].split("] ", 1)[1] for c in C01}
+            res = []
+            for k, a, b in re.findall(r"Cặp (\d+): mục (\d+) \(a\) và mục (\d+) \(b\)", user):
+                hit = {heads[int(a)], heads[int(b)]} == c01
+                res.append({"pair": int(k), "same_attribute": hit, "attribute": "thời hạn đổi" if hit else "",
+                            "value_a": "15 ngày" if hit else "", "value_b": "7 ngày" if hit else "", "applies_a": True,
+                            "applies_b": True, "outcome_a": "15 ngày", "outcome_b": "7 ngày", "outcomes_differ": hit})
+            return {"pairs": res}
         if "scores" in props:
             return {"scores": [{"id": i, "score": 2} for i in range(1, n + 1)]}
         user = messages[1]["content"]
@@ -197,3 +207,25 @@ def test_identical_or_empty_outcomes_are_not_conflicts():
     grader.apply_pair_checks(g2, grader.candidate_pairs(g2, cits), {"pairs": [
         {**base, "pair": 1, "value_a": "", "value_b": "b", "outcome_a": "x", "outcome_b": "y"}]})   # no value on side a
     assert not g2.conflicts
+
+
+def test_main_call_conflict_needs_pairwise_confirmation():
+    # Week-7 false conflict N012: both rules make a 12,000,000 d order at 8 km free
+    cits = ["CS-GIAO-HANG-2025#phi-giao-hang", "TB-GIAO-HANG-2026#mien-phi-giao-hang", OTHER]
+    g = grader.interpret(out([(1, "relevant"), (2, "relevant")], [(1, "answered", [1, 2])],
+                             conflicts=[(1, 2, "miễn phí giao", "500.000 đ, 20 km", "300.000 đ, 10 km", True)]), an(), cits)
+    assert g.decision == "escalate"                                       # before the check
+    pairs = grader.candidate_pairs(g, cits)
+    assert pairs == [(cits[0], cits[1])]
+    grader.apply_pair_checks(g, pairs, {"pairs": [
+        {"pair": 1, "same_attribute": True, "attribute": "miễn phí giao", "value_a": "500.000 đ", "value_b": "300.000 đ",
+         "applies_a": True, "applies_b": True, "outcome_a": "miễn phí", "outcome_b": "miễn phí", "outcomes_differ": False}]})
+    grader.confirm_main_conflicts(g)
+    assert g.decision == "answer" and g.rejected_conflicts[-1]["rejected_because"] == "not confirmed by pair check"
+
+
+def test_reranker_top_sections_enter_the_pair_check():
+    cits = [C01[0], OTHER, C01[1]]
+    g = grader.interpret(out([(1, "relevant"), (2, "irrelevant"), (3, "irrelevant")], [(1, "answered", [1])]), an(), cits)
+    assert grader.candidate_pairs(g, cits) == []                           # policy side graded irrelevant (probe C01)
+    assert grader.candidate_pairs(g, cits, extra=[C01[1]]) == [(C01[0], C01[1])]

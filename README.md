@@ -13,6 +13,7 @@ An assistant for customer-support agents of a fictional Vietnamese electronics r
 - **Week 5:** BM25 / vector / hybrid-RRF retrievers with validity filter, citation-level Recall@K, MRR, nDCG, Both@K and bootstrap CIs; hybrid (BM25 + text-embedding-3-small) is best, test MRR 0.84 vs 0.76 for BM25: [docs/week5.md](docs/week5.md)
 - **Week 6:** LLM reranker over the hybrid top 20 (test MRR 0.81 → 0.89, conflict Both@5 0.47 → 0.82), local cross-encoder bge-reranker-v2-m3 compared (weaker on conflicts, kept as alternative), shared answer prompt, Vector RAG and Hybrid RAG baselines; on dev both answer almost every ticket (0/8 conflicts escalated): [docs/week6.md](docs/week6.md)
 - **Week 7:** Corrective RAG I: ticket analysis, multi-query retrieval, evidence grader with pairwise conflict check (LLM judges, code decides); dev decision accuracy 0.79 vs 0.58 for Hybrid RAG, all 8 conflict tickets escalated: [docs/week7.md](docs/week7.md)
+- **Weeks 8-10:** complete Corrective RAG (query rewriting, answer / clarify / escalate branches, citation check), LLM judge with calibration, evaluation runner, ablations on dev and one final run on test: decision accuracy 0.73 vs 0.63 for Hybrid RAG, macro-F1 0.69 vs 0.45, 15/17 conflicts escalated, faithfulness 1.93 vs 1.84: [docs/week8-10.md](docs/week8-10.md)
 - Plan: [docs/plan.md](docs/plan.md)
 
 ## Setup
@@ -37,6 +38,8 @@ python scripts/run_baselines.py                      # Week-6 Vector RAG and Hyb
 pip install -r requirements-ce.txt                   # optional: local cross-encoder (sentence-transformers, torch)
 python scripts/eval_rerank.py --rerankers llm,ce     # LLM reranker vs BAAI/bge-reranker-v2-m3 (--ce-model phoranker | viranker)
 python scripts/eval_grader.py --grader-model gpt-4.1-mini   # Week-7 Corrective RAG I on dev (API, cached, ~USD 0.3)
+python scripts/evaluate.py --split dev --ablations --calibrate      # Weeks 9-10: 3 systems + ablations + judge calibration (GRADER_MODEL=gpt-4.1-mini, JUDGE_MODEL=gpt-4.1)
+python scripts/evaluate.py --split test --crag-config crag-no-check # Week 10: final run on test with the frozen configuration
 pytest -q
 ```
 
@@ -53,9 +56,10 @@ data/poc/                      toy corpus and queries for the feasibility checks
 src/rag_cskh/                  text.py (Vietnamese tokeniser), bm25.py, corpus.py (parser), chunking.py, tickets.py (label validation),
                                retrieval.py, embeddings.py, metrics.py, llm.py (cached LLM calls), evidence.py, rerank.py, cross_encoder.py,
                                answer.py (shared answer prompt), pipelines.py (baselines), answer_metrics.py,
-                               analysis.py, multiquery.py, grader.py, crag.py (Corrective RAG I)
+                               analysis.py, multiquery.py, grader.py, crag.py (Corrective RAG), rewrite.py, respond.py, verify.py,
+                               judge.py (LLM judge)
 scripts/                       check_env.py, poc_tokenization.py, poc_grading.py, build_corpus.py, probe_conflicts.py,
                                validate_tickets.py, split_tickets.py, llm_label_check.py, eval_retrieval.py, eval_rerank.py,
-                               run_baselines.py, eval_grader.py
+                               run_baselines.py, eval_grader.py, evaluate.py
 tests/                         data formats, knowledge base, chunking, tickets, retrieval and metrics, tokeniser, BM25
 ```

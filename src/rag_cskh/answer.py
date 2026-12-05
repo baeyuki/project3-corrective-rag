@@ -67,8 +67,11 @@ def clean_citations(raw: list[str], evidence: list[str]) -> tuple[list[str], lis
     return [c for c in found if c in allowed], [c for c in found if c not in allowed]
 
 
-def generate(llm, ticket: str, evidence: list[str], store: SectionStore) -> dict:
-    out, record = llm.chat_json(build_messages(ticket, evidence, store), SCHEMA, "answer")
+def generate(llm, ticket: str, evidence: list[str], store: SectionStore, feedback: list[dict] | None = None) -> dict:
+    """``feedback``: extra turns appended after the shared prompt (Week-8 citation-check retry); the shared
+    instructions themselves never change."""
+    messages = build_messages(ticket, evidence, store) + list(feedback or [])
+    out, record = llm.chat_json(messages, SCHEMA, "answer")
     valid, invalid = clean_citations(out["citations"], evidence)
     return {**out, "citations": valid, "invalid_citations": invalid,
             "tokens": record["prompt_tokens"] + record["completion_tokens"], "latency_s": record["latency_s"]}

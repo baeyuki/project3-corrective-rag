@@ -15,6 +15,8 @@ import json
 import os
 import threading
 import time
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -24,7 +26,31 @@ from rag_cskh.embeddings import load_env
 CACHE_DIR = ROOT / "data" / "index" / "llm_cache"
 
 # USD per 1M tokens (input, output), OpenAI list prices; used only for the cost estimate in reports.
-PRICES = {"gpt-4o-mini": (0.15, 0.60), "gpt-4.1-mini": (0.40, 1.60), "gpt-4.1-nano": (0.10, 0.40)}
+PRICES = {"gpt-4o-mini": (0.15, 0.60), "gpt-4.1-mini": (0.40, 1.60), "gpt-4.1-nano": (0.10, 0.40),
+          "gpt-4.1": (2.00, 8.00), "gpt-4o": (2.50, 10.00), "gpt-6-luna": (0.10, 0.50),
+          "gpt-6.1-terra": (1.00, 5.00)}
+
+# Per-ticket accounting (Week 8): ``with metered() as calls:`` collects every chat_json call made in this thread
+# (model, tokens, original latency, cached or not), so cost and latency can be reported per ticket and per system.
+_METER: ContextVar[list | None] = ContextVar("llm_meter", default=None)
+
+
+@contextmanager
+def metered():
+    calls: list[dict] = []
+    token = _METER.set(calls)
+    try:
+        yield calls
+    finally:
+        _METER.reset(token)
+
+
+def summarize_calls(calls: list[dict]) -> dict:
+    cost = sum((c["prompt_tokens"] * PRICES.get(c["model"], (0, 0))[0] + c["completion_tokens"] * PRICES.get(c["model"], (0, 0))[1])
+               / 1e6 for c in calls)
+    return {"calls": len(calls), "prompt_tokens": sum(c["prompt_tokens"] for c in calls),
+            "completion_tokens": sum(c["completion_tokens"] for c in calls), "latency_s": round(sum(c["latency_s"] for c in calls), 2),
+            "cost_usd": round(cost, 5)}
 
 
 @dataclass
@@ -85,6 +111,10 @@ class CachedLLM:
                 with self.path.open("a", encoding="utf-8") as f:
                     f.write(json.dumps(row, ensure_ascii=False) + "\n")
         self.usage.add(row, cached)
+        meter = _METER.get()
+        if meter is not None:
+            meter.append({"model": self.model, "prompt_tokens": row["prompt_tokens"], "completion_tokens": row["completion_tokens"],
+                          "latency_s": row["latency_s"], "cached": cached})
         return row["out"], row
 
 
@@ -100,13 +130,24 @@ def openai_llm(model: str | None = None, env_var: str = "LLM_MODEL", cache_dir: 
                 raise RuntimeError("OPENAI_API_KEY missing: copy .env.example to .env and set it")
             from openai import OpenAI
             client = OpenAI(timeout=120)
+        extra = {"temperature": 0}
+        effort = os.getenv("REASONING_EFFORT")          # optional, for reasoning models (e.g. low)
+        if effort:
+            extra["reasoning_effort"] = effort
         for attempt in range(5):
             try:
                 resp = client.chat.completions.create(
-                    model=model, temperature=0, messages=messages,
+                    model=model, messages=messages, **extra,
                     response_format={"type": "json_schema", "json_schema": {"name": name, "strict": True, "schema": schema}})
                 return resp.choices[0].message.content, resp.usage.prompt_tokens, resp.usage.completion_tokens
-            except Exception:  # network or rate-limit errors: back off and retry
+            except Exception as e:  # network or rate-limit errors: back off and retry
+                msg = str(e)
+                if "temperature" in msg and "temperature" in extra:   # reasoning models reject temperature
+                    extra.pop("temperature")
+                    continue
+                if "reasoning_effort" in msg and "reasoning_effort" in extra:   # non-reasoning models reject it
+                    extra.pop("reasoning_effort")
+                    continue
                 if attempt == 4:
                     raise
                 time.sleep(2 ** attempt)

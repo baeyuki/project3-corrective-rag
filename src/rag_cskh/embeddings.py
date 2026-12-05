@@ -14,6 +14,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import threading
 import time
 from pathlib import Path
 from typing import Protocol
@@ -62,6 +63,7 @@ class CachedEmbedder:
         self.path = cache_dir / f"{name.replace('/', '_')}.jsonl"
         self.cache: dict[str, list[float]] = {}
         self.api_texts = 0
+        self._lock = threading.Lock()     # Week 8: query rewriting embeds new texts from worker threads
         if self.path.exists():
             for line in self.path.read_text(encoding="utf-8").splitlines():
                 if line.strip():
@@ -69,6 +71,11 @@ class CachedEmbedder:
                     self.cache[row["k"]] = row["v"]
 
     def embed(self, texts: list[str]) -> np.ndarray:
+        with self._lock:
+            self._fill(texts)
+        return normalise(np.array([self.cache[_key(t)] for t in texts], dtype=np.float32))
+
+    def _fill(self, texts: list[str]) -> None:
         todo = list(dict.fromkeys(t for t in texts if _key(t) not in self.cache))
         if todo:
             self.path.parent.mkdir(parents=True, exist_ok=True)
@@ -80,7 +87,6 @@ class CachedEmbedder:
                         self.cache[_key(text)] = list(map(float, vec))
                         f.write(json.dumps({"k": _key(text), "v": self.cache[_key(text)]}) + "\n")
             self.api_texts += len(todo)
-        return normalise(np.array([self.cache[_key(t)] for t in texts], dtype=np.float32))
 
 
 def openai_embedder(model: str | None = None, cache_dir: Path = CACHE_DIR) -> CachedEmbedder:
